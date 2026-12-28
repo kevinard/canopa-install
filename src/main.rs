@@ -4,12 +4,14 @@
 mod answers;
 mod command;
 mod disks;
+mod enter;
 mod guided;
 mod install;
 mod medium;
 mod report;
 
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -42,6 +44,17 @@ enum Command {
     },
     /// Install from an answers file
     Apply(Apply),
+    /// Open a shell in the system installed on a disk, to repair it
+    Enter {
+        /// The whole disk, such as /dev/nvme0n1
+        disk: PathBuf,
+        /// Use this root instead of the one that boots next, such as @
+        #[arg(long, value_name = "PATH")]
+        subvolume: Option<String>,
+        /// Run this command instead of a shell
+        #[arg(last = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Args)]
@@ -64,7 +77,7 @@ fn main() -> ExitCode {
     let json = matches!(&cli.command, Some(Command::Apply(apply)) if apply.json);
     let report = Reporter::new(json);
     match run(cli, &report) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             report.error(&error);
             ExitCode::FAILURE
@@ -72,13 +85,24 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli, report: &Reporter) -> Result<()> {
+fn run(cli: Cli, report: &Reporter) -> Result<ExitCode> {
     ensure!(
         rustix::process::geteuid().is_root(),
         "canopa-install needs root to read and write disks"
     );
     match cli.command {
-        Some(Command::Disks { json }) => list_disks(json),
+        Some(Command::Disks { json }) => list_disks(json)?,
+        Some(Command::Enter {
+            disk,
+            subvolume,
+            command,
+        }) => {
+            let medium = Medium::open(&cli.medium).ok();
+            install::close_interrupted();
+            let status = enter::enter(&disk, subvolume.as_deref(), medium.as_ref(), &command)?;
+            let code = status.code().and_then(|code| u8::try_from(code).ok());
+            return Ok(code.map_or(ExitCode::FAILURE, ExitCode::from));
+        }
         Some(Command::Apply(apply)) => {
             let medium = Medium::open(&cli.medium)?;
             install::close_interrupted();
@@ -86,13 +110,13 @@ fn run(cli: Cli, report: &Reporter) -> Result<()> {
             let disk = check(&answers)?;
             if apply.dry_run {
                 report.checked(&disk);
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             if !apply.yes {
                 ensure!(!apply.json, "--json needs --yes, since it cannot ask");
                 guided::confirm(&disk)?;
             }
-            install::install(&medium, &answers, &disk, report)
+            install::install(&medium, &answers, &disk, report)?;
         }
         None => {
             let medium = Medium::open(&cli.medium)?;
@@ -100,9 +124,10 @@ fn run(cli: Cli, report: &Reporter) -> Result<()> {
             let answers = guided::ask()?;
             let disk = check(&answers)?;
             guided::confirm(&disk)?;
-            install::install(&medium, &answers, &disk, report)
+            install::install(&medium, &answers, &disk, report)?;
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Everything that can be known before the disk is erased.

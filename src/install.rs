@@ -19,10 +19,11 @@ use crate::{
     report::{Logged, Reporter, Step},
 };
 
-const VOLUME: &str = "/run/canopa-install/volume";
-const ESP: &str = "/run/canopa-install/esp";
-/// Device mapper name of the target's volume while installing.
-const MAPPER: &str = "canopa-install";
+/// The top level of the target's Btrfs volume.
+pub(crate) const VOLUME: &str = "/run/canopa-install/volume";
+pub(crate) const ESP: &str = "/run/canopa-install/esp";
+/// Device mapper name of the target's volume while this program uses it.
+pub(crate) const MAPPER: &str = "canopa-install";
 /// Canopa's regular users start here.
 const USER_ID: &str = "1000";
 const MOUNT_OPTIONS: &str = "noatime,compress=zstd";
@@ -33,11 +34,8 @@ pub(crate) fn install(
     disk: &Disk,
     report: &Reporter,
 ) -> Result<()> {
-    let runner = Runner::new()?;
-    // Mounts made here are not seen elsewhere and end with this process.
-    // SAFETY: this process has one thread, so no other one depends on them.
-    unsafe { unshare_unsafe(UnshareFlags::NEWNS) }.context("creating a mount namespace")?;
-    runner.run(Command::new("mount").args(["--make-rprivate", "/"]))?;
+    let runner = Runner::logged()?;
+    keep_mounts_private(&runner)?;
 
     let target = Target {
         medium,
@@ -47,7 +45,7 @@ pub(crate) fn install(
         root: Path::new(VOLUME).join("@"),
     };
     let result = target.write(disk);
-    let closed = target.close();
+    let closed = close(&runner, &[REPOSITORIES, ESP, VOLUME]);
     let recovery_key = result.context(Logged)?;
     closed.context(Logged)?;
     report.done(recovery_key.as_deref());
@@ -159,7 +157,7 @@ impl Target<'_> {
                 .args(["--force", "--label", "canopa"])
                 .arg(device),
         )?;
-        self.mount(device, Path::new(VOLUME), "subvolid=5")?;
+        mount_subvolume(self.runner, device, Path::new(VOLUME), "subvolid=5")?;
         for subvolume in ["@", "@environments", "@var", "@home"] {
             self.runner.run(
                 Command::new("btrfs")
@@ -167,23 +165,7 @@ impl Target<'_> {
                     .arg(Path::new(VOLUME).join(subvolume)),
             )?;
         }
-        create_dir_all(Path::new(ESP))?;
-        self.runner.run(
-            Command::new("mount")
-                .args(["-o", "umask=0077"])
-                .arg(esp)
-                .arg(ESP),
-        )
-    }
-
-    fn mount(&self, device: &Path, at: &Path, subvolume: &str) -> Result<()> {
-        create_dir_all(at)?;
-        self.runner.run(
-            Command::new("mount")
-                .args(["-t", "btrfs", "-o", &format!("{MOUNT_OPTIONS},{subvolume}")])
-                .arg(device)
-                .arg(at),
-        )
+        mount_esp(self.runner, esp, Path::new(ESP))
     }
 
     fn install_packages(&self) -> Result<()> {
@@ -243,7 +225,7 @@ impl Target<'_> {
 
     fn add_user(&self, device: &Path) -> Result<()> {
         let home = self.root.join("home");
-        self.mount(device, &home, "subvol=/@home")?;
+        mount_subvolume(self.runner, device, &home, "subvol=/@home")?;
         let user = &self.answers.user;
         self.runner.run(
             Command::new("useradd")
@@ -317,29 +299,6 @@ impl Target<'_> {
         })
     }
 
-    /// Unmount and close everything, also after a failure, so that the disk is
-    /// free for another try.
-    fn close(&self) -> Result<()> {
-        for path in [REPOSITORIES, ESP, VOLUME] {
-            if self.is_mounted(path)? {
-                self.runner
-                    .run(Command::new("umount").args(["--recursive", path]))?;
-            }
-        }
-        if Path::new("/dev/mapper").join(MAPPER).exists() {
-            self.runner
-                .run(Command::new("cryptsetup").args(["close", MAPPER]))?;
-        }
-        Ok(())
-    }
-
-    fn is_mounted(&self, path: &str) -> Result<bool> {
-        let mounts = fs::read_to_string("/proc/self/mounts")?;
-        Ok(mounts
-            .lines()
-            .any(|line| line.split(' ').nth(1) == Some(path)))
-    }
-
     fn cps(&self, arguments: impl FnOnce(&mut Command) -> &mut Command) -> Result<()> {
         self.runner.run(arguments(&mut Command::new("cps")))
     }
@@ -354,12 +313,66 @@ impl Target<'_> {
     }
 }
 
-fn create_dir_all(path: &Path) -> Result<()> {
+/// Mounts made after this are not seen elsewhere and end with this process.
+pub(crate) fn keep_mounts_private(runner: &Runner) -> Result<()> {
+    // SAFETY: this process has one thread, so no other one depends on them.
+    unsafe { unshare_unsafe(UnshareFlags::NEWNS) }.context("creating a mount namespace")?;
+    runner.run(Command::new("mount").args(["--make-rprivate", "/"]))
+}
+
+/// Mount the subvolume of `device` that `option` names at a new directory.
+pub(crate) fn mount_subvolume(
+    runner: &Runner,
+    device: &Path,
+    at: &Path,
+    option: &str,
+) -> Result<()> {
+    create_dir_all(at)?;
+    runner.run(
+        Command::new("mount")
+            .args(["-t", "btrfs", "-o", &format!("{MOUNT_OPTIONS},{option}")])
+            .arg(device)
+            .arg(at),
+    )
+}
+
+pub(crate) fn mount_esp(runner: &Runner, esp: &Path, at: &Path) -> Result<()> {
+    create_dir_all(at)?;
+    runner.run(
+        Command::new("mount")
+            .args(["-t", "vfat", "-o", "umask=0077"])
+            .arg(esp)
+            .arg(at),
+    )
+}
+
+/// Unmount `mounts` and lock the volume, also after a failure, so that the disk is
+/// free for another try.
+pub(crate) fn close(runner: &Runner, mounts: &[&str]) -> Result<()> {
+    for path in mounts {
+        if is_mounted(path)? {
+            runner.run(Command::new("umount").args(["--recursive", path]))?;
+        }
+    }
+    if Path::new("/dev/mapper").join(MAPPER).exists() {
+        runner.run(Command::new("cryptsetup").args(["close", MAPPER]))?;
+    }
+    Ok(())
+}
+
+fn is_mounted(path: &str) -> Result<bool> {
+    let mounts = fs::read_to_string("/proc/self/mounts")?;
+    Ok(mounts
+        .lines()
+        .any(|line| line.split(' ').nth(1) == Some(path)))
+}
+
+pub(crate) fn create_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))
 }
 
-/// Close the volume of an installation that was interrupted, which would keep its
-/// disk in use. This fails harmlessly if that installation is still running.
+/// Close the volume of a run that was interrupted, which would keep its disk in
+/// use. This fails harmlessly if that run still goes on.
 pub(crate) fn close_interrupted() {
     if Path::new("/dev/mapper").join(MAPPER).exists() {
         let _ = Command::new("cryptsetup")

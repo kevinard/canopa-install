@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Install Canopa in a virtual machine without a network, and boot the result.
+"""Install Canopa in a virtual machine without a network, break the result,
+repair it with `canopa-install enter`, and boot it.
 
 usage: tests/vm.py [--unencrypted] ISO
 
@@ -23,6 +24,19 @@ from pathlib import Path
 PROGRAM = Path(__file__).parent.parent / "target/debug/canopa-install"
 FIRMWARE = Path("/usr/share/edk2/x64")
 PASSPHRASE, USER, PASSWORD = "disk secret", "ada", "user secret"
+FORGOTTEN = "forgotten secret"
+
+BREAK = """
+rm /usr/bin/login
+rm -r /efi/EFI/BOOT /efi/EFI/systemd
+sleep 1000 &
+"""
+REPAIR = f"""
+cps repair --yes
+bootctl install --variables=yes
+cps mark --stage --yes explicit apps/less
+echo '{USER}:{PASSWORD}' | chpasswd
+"""
 
 
 class Machine:
@@ -67,7 +81,7 @@ class Machine:
         time.sleep(1)
         self.console.sendall(f"{line}\r".encode())
 
-    def run(self, script, timeout=120):
+    def run(self, script, timeout=900):
         """Run a shell script and return its output, which must not fail."""
         encoded = base64.b64encode(script.encode()).decode()
         self.type("stty -echo; rm -f /run/script")
@@ -128,10 +142,13 @@ keymap "us"
 locale "en_US.UTF-8"
 timezone "Europe/Paris"
 hostname "canopa-test"
-user "{USER}" password="{PASSWORD}"
+user "{USER}" password="{FORGOTTEN}"
 kernel-options "console=tty0 console=ttyS0"
 """
     )
+    # A stick is larger than the medium on it.
+    stick = work / "stick.qcow2"
+    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", iso, "-F", "raw", stick, "32G"], check=True)
     files = work / "files.img"
     subprocess.run(["mkfs.fat", "-C", "-n", "FILES", files, "262144"], check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["mcopy", "-i", files, PROGRAM, work / "answers.kdl", "::"], check=True)
@@ -139,7 +156,7 @@ kernel-options "console=tty0 console=ttyS0"
     print("== install from a USB stick")
     machine = Machine(
         work,
-        "-drive", f"file={iso},if=none,id=medium,format=raw,snapshot=on",
+        "-drive", f"file={stick},if=none,id=medium,format=qcow2",
         "-device", "usb-storage,drive=medium,removable=on,bootindex=1",
         "-drive", f"file={files},if=none,id=files,format=raw,readonly=on",
         "-device", "virtio-blk-pci,drive=files",
@@ -156,7 +173,27 @@ kernel-options "console=tty0 console=ttyS0"
     done = json.loads(output.splitlines()[-1])
     assert done["event"] == "done" and bool(done["recovery-key"]) == encrypted, done
     log = machine.run("cat /run/canopa-install.log")
-    assert not any(secret in log for secret in filter(None, [PASSPHRASE, PASSWORD, done["recovery-key"]])), "the log has a secret"
+    assert not any(secret in log for secret in filter(None, [PASSPHRASE, FORGOTTEN, done["recovery-key"]])), "the log has a secret"
+
+    print("== break and repair it")
+    unlock = f"printf %s '{PASSPHRASE}' |" if encrypted else ""
+    enter = f"{unlock} /tmp/canopa-install enter /dev/nvme0n1"
+    machine.run(f"{enter} -- sh -ec '{BREAK}'")
+    machine.run(f"! {enter} -- cps verify --quick")
+    quoted = REPAIR.replace("'", "'\\''")
+    print(machine.run(f"{enter} -- sh -exc '{quoted}' 2>&1"))
+    machine.run(f"{enter} -- cps verify")
+    machine.run(f"{enter} --subvolume @ -- cps list apps/less | grep dependency")
+    # The disk is free again, whatever ran in there.
+    machine.run("test ! -e /dev/mapper/canopa-install; /tmp/canopa-install disks | grep -E '^/dev/nvme0n1 .*[)]$'")
+    machine.type("/tmp/canopa-install enter /dev/nvme0n1")
+    if encrypted:
+        machine.expect("(?i)passphrase", 30)
+        machine.type(PASSPHRASE)
+    machine.expect("Type exit", 30)
+    machine.type("cat /etc/hostname; findmnt -no FSTYPE /efi; exit 7")
+    machine.expect(r"canopa-test\s+vfat", 30)
+    machine.run("test ! -e /dev/mapper/canopa-install")
     machine.power_off()
 
     # The recovery key must work as well as the passphrase.
@@ -173,6 +210,8 @@ kernel-options "console=tty0 console=ttyS0"
                 test "$(hostname)" = canopa-test
                 grep -qx LANG=en_US.UTF-8 /etc/locale.conf
                 test "$(readlink -f /etc/localtime)" = /usr/share/zoneinfo/Europe/Paris
+                cps list apps/less | grep explicit
+                cps boot list | grep '^[*].*known-good'
                 cps verify
                 cps upgrade --check
                 """

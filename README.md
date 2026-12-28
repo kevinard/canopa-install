@@ -1,17 +1,19 @@
 # canopa-install
 
-Install Canopa on a disk from its live medium, without a network. The medium
-comes from [`canopa-tools iso`](https://github.com/kevinard/canopa-tools/blob/main/docs/iso.md),
+Install Canopa on a disk from its live medium, or repair an installed system from
+it. Neither needs a network. The medium comes from
+[`canopa-tools iso`](https://github.com/kevinard/canopa-tools/blob/main/docs/iso.md),
 which puts the signed packages in `/install`.
 
 ```sh
 canopa-install                      # ask what to install, then install it
 canopa-install apply answers.kdl    # install from a file
 canopa-install disks                # list the disks, and why one can't be used
+canopa-install enter /dev/nvme0n1   # open a shell in the system on a disk
 ```
 
-It erases a whole disk, and asks you to type the disk's name first. The machine
-needs UEFI and a disk of at least 16 GiB.
+Installing erases a whole disk, and asks you to type the disk's name first. The
+machine needs UEFI and a disk of at least 16 GiB.
 
 ## What it sets up
 
@@ -25,6 +27,38 @@ needs UEFI and a disk of at least 16 GiB.
 
 The installed system has the medium's package catalog in `/var/lib/cps`, but no
 mirror. Until you configure one, it can't download updates or other packages.
+
+## Repair an installed system
+
+`canopa-install enter DISK` asks for the disk's passphrase or recovery key, mounts
+the system that boots next as it is when it runs, and opens a root shell in it.
+Type `exit` to unmount and lock the disk. The live system's keyboard layout
+applies, so run `loadkeys fr` first if yours is French.
+
+| Problem | In the shell |
+| --- | --- |
+| Damaged or missing files | `cps verify`, then `cps repair` |
+| The last upgrade broke something | `cps boot rollback` |
+| The firmware no longer finds the system | `bootctl install --variables=yes` |
+| A forgotten password | `passwd USER` |
+
+`cps repair` takes packages from the medium when the system has no mirror. The
+medium must have the same versions as the system.
+
+When a file that the system needs to boot is damaged, `cps repair` leaves the
+running files alone and prints `Prepared recovery root DIRECTORY`. Copy the files
+that it listed from there, and check the result:
+
+```sh
+cp -a DIRECTORY/usr/lib/systemd/systemd /usr/lib/systemd/
+cps verify
+```
+
+- `enter DISK -- COMMAND` runs one command instead of a shell, and exits with its
+  status.
+- `--subvolume PATH` enters another root of the disk, such as `@`. Without a
+  readable boot entry you have to choose one, and `enter` lists them.
+- A passphrase can also come from standard input.
 
 ## Answers file
 
@@ -76,7 +110,7 @@ The exit status is 0 on success and 1 on an error. The log,
 ```sh
 cargo test
 cargo build
-tests/vm.py canopa.iso    # install in a virtual machine and boot the result
+tests/vm.py canopa.iso    # install in a virtual machine, repair the result and boot it
 ```
 
 `tests/vm.py` needs a medium built with `--options 'console=tty0 console=ttyS0'`.
