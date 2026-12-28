@@ -1,0 +1,5 @@
+# The same toolchain as CPS and canopa-tools.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
