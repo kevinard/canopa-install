@@ -1,4 +1,4 @@
-//! Run the system's tools. Their output goes to a log, not to the screen.
+//! Run the system's tools.
 
 use std::{
     ffi::OsStr,
@@ -13,23 +13,35 @@ use anyhow::{Context, Result, ensure};
 pub(crate) const LOG: &str = "/run/canopa-install.log";
 
 pub(crate) struct Runner {
-    log: File,
+    /// Where the output of commands goes, or `None` for the terminal.
+    log: Option<File>,
 }
 
 impl Runner {
-    pub(crate) fn new() -> Result<Self> {
+    /// Write the commands and their output to [`LOG`], not to the screen.
+    pub(crate) fn logged() -> Result<Self> {
         let log = File::create(LOG).with_context(|| format!("creating {LOG}"))?;
-        Ok(Self { log })
+        Ok(Self { log: Some(log) })
+    }
+
+    pub(crate) fn terminal() -> Self {
+        Self { log: None }
+    }
+
+    fn sink(&self) -> Result<Stdio> {
+        Ok(match &self.log {
+            Some(log) => log.try_clone()?.into(),
+            None => Stdio::inherit(),
+        })
     }
 
     pub(crate) fn run(&self, command: &mut Command) -> Result<()> {
-        self.start(command.stdout(self.log.try_clone()?), None)
-            .map(drop)
+        self.start(command.stdout(self.sink()?), None).map(drop)
     }
 
     /// Run a command that reads `input`, which is not logged.
     pub(crate) fn run_with_input(&self, command: &mut Command, input: &str) -> Result<()> {
-        self.start(command.stdout(self.log.try_clone()?), Some(input))
+        self.start(command.stdout(self.sink()?), Some(input))
             .map(drop)
     }
 
@@ -49,7 +61,9 @@ impl Runner {
             .unwrap_or(OsStr::new("command"))
             .to_string_lossy()
             .into_owned();
-        writeln!(&self.log, "+ {command:?}")?;
+        if let Some(mut log) = self.log.as_ref() {
+            writeln!(log, "+ {command:?}")?;
+        }
         let mut child = command
             .env("LC_ALL", "C.UTF-8")
             .stdin(if input.is_some() {
@@ -57,7 +71,7 @@ impl Runner {
             } else {
                 Stdio::null()
             })
-            .stderr(self.log.try_clone()?)
+            .stderr(self.sink()?)
             .spawn()
             .with_context(|| format!("running {program}"))?;
         if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
