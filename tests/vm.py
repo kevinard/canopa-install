@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Install Canopa in a virtual machine without a network, and boot the result.
+
+usage: tests/vm.py [--unencrypted] ISO
+
+ISO is written by `canopa-tools iso` with --options 'console=tty0 console=ttyS0'.
+Needs KVM, QEMU, OVMF, mtools, and `cargo build`. It takes about 15 minutes.
+"""
+
+import argparse
+import atexit
+import base64
+import json
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROGRAM = Path(__file__).parent.parent / "target/debug/canopa-install"
+FIRMWARE = Path("/usr/share/edk2/x64")
+PASSPHRASE, USER, PASSWORD = "disk secret", "ada", "user secret"
+
+
+class Machine:
+    """A running VM and its serial console."""
+
+    def __init__(self, work, *drives):
+        console = work / "console"
+        console.unlink(missing_ok=True)
+        # USB 2, because OVMF often stalls on any stick behind qemu-xhci.
+        self.qemu = subprocess.Popen(
+            ["qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host"]
+            + ["-smp", "4", "-m", "3G", "-display", "none", "-nic", "none"]
+            + ["-drive", f"if=pflash,format=raw,readonly=on,file={FIRMWARE}/OVMF_CODE.4m.fd"]
+            + ["-drive", f"if=pflash,format=raw,file={work}/vars.fd"]
+            + ["-device", "usb-ehci", "-serial", f"unix:{console},server=on,wait=off"]
+            + ["-drive", f"file={work}/target.raw,if=none,id=target,format=raw,cache=unsafe"]
+            + ["-device", "nvme,drive=target,serial=TARGET,bootindex=2"]
+            + list(drives)
+        )
+        atexit.register(self.qemu.kill)
+        while not console.exists():
+            if self.qemu.poll() is not None:
+                sys.exit("QEMU did not start")
+            time.sleep(0.1)
+        self.console = socket.socket(socket.AF_UNIX)
+        self.console.connect(str(console))
+        self.console.settimeout(1)
+
+    def expect(self, pattern, timeout):
+        text = ""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                text += self.console.recv(65536).decode(errors="replace")
+            except TimeoutError:
+                continue
+            if re.search(pattern, text):
+                return text
+        sys.exit(f"no {pattern!r} after {timeout}s in: {text[-3000:]}")
+
+    def type(self, line):
+        time.sleep(1)
+        self.console.sendall(f"{line}\r".encode())
+
+    def run(self, script, timeout=120):
+        """Run a shell script and return its output, which must not fail."""
+        encoded = base64.b64encode(script.encode()).decode()
+        self.type("stty -echo; rm -f /run/script")
+        for start in range(0, len(encoded), 200):
+            self.type(f"printf %s {encoded[start:start + 200]} >> /run/script")
+        # The split words keep the echoed command from matching.
+        self.type("echo BE''GIN; base64 -d /run/script | sh -e; echo EN''D $?")
+        text = self.expect(r"END \d+", timeout)
+        output = text.split("BEGIN")[-1].rsplit("END", 1)[0].replace("\r", "").strip()
+        if not text.rstrip().endswith("END 0") and "END 0" not in text:
+            sys.exit(f"failed in the VM: {script}\n{output}")
+        return output
+
+    def power_off(self):
+        self.type("systemctl poweroff")
+        # Read to the end: a full console would block the shutdown.
+        self.console.settimeout(120)
+        while self.console.recv(65536):
+            pass
+        self.qemu.wait(10)
+
+
+def log_in(machine, secret):
+    if secret:
+        machine.expect("(?i)passphrase", 120)
+        machine.type(secret)
+    machine.expect("login: ", 180)
+    machine.type(USER)
+    machine.expect("(?i)password", 30)
+    machine.type(PASSWORD)
+    machine.expect(r"\$ ", 30)
+    machine.type("sudo -i")
+    machine.expect("(?i)password", 30)
+    machine.type(PASSWORD)
+    machine.expect("# ", 30)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--unencrypted", action="store_true")
+    parser.add_argument("iso", type=Path)
+    options = parser.parse_args()
+    encryption = "#false" if options.unencrypted else f'passphrase="{PASSPHRASE}"'
+    with tempfile.TemporaryDirectory(prefix="canopa-install.", dir=PROGRAM.parent) as work:
+        test(Path(work), options.iso.resolve(), encryption, not options.unencrypted)
+    print("vm.py: passed")
+
+
+def test(work, iso, encryption, encrypted):
+    shutil.copy(FIRMWARE / "OVMF_VARS.4m.fd", work / "vars.fd")
+    with open(work / "target.raw", "wb") as target:
+        target.truncate(24 << 30)
+    (work / "answers.kdl").write_text(
+        f"""schema-version 1 kind="install-answers"
+disk "/dev/disk/by-id/nvme-QEMU_NVMe_Ctrl_TARGET"
+encryption {encryption}
+keymap "us"
+locale "en_US.UTF-8"
+timezone "Europe/Paris"
+hostname "canopa-test"
+user "{USER}" password="{PASSWORD}"
+kernel-options "console=tty0 console=ttyS0"
+"""
+    )
+    files = work / "files.img"
+    subprocess.run(["mkfs.fat", "-C", "-n", "FILES", files, "262144"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["mcopy", "-i", files, PROGRAM, work / "answers.kdl", "::"], check=True)
+
+    print("== install from a USB stick")
+    machine = Machine(
+        work,
+        "-drive", f"file={iso},if=none,id=medium,format=raw,snapshot=on",
+        "-device", "usb-storage,drive=medium,removable=on,bootindex=1",
+        "-drive", f"file={files},if=none,id=files,format=raw,readonly=on",
+        "-device", "virtio-blk-pci,drive=files",
+    )
+    machine.expect("# ", 180)
+    machine.run("mkdir /run/files; mount -o ro /dev/disk/by-label/FILES /run/files; cp /run/files/canopa-install /tmp")
+    disks = {disk["path"]: disk["problem"] for disk in json.loads(machine.run("/tmp/canopa-install disks --json"))}
+    assert disks["/dev/nvme0n1"] is None, disks
+    assert disks["/dev/sda"] == "it is in use", f"the medium could be erased: {disks}"
+    output = machine.run(
+        "/tmp/canopa-install apply --yes --json /run/files/answers.kdl || { tail -30 /run/canopa-install.log; false; }",
+        1800,
+    )
+    done = json.loads(output.splitlines()[-1])
+    assert done["event"] == "done" and bool(done["recovery-key"]) == encrypted, done
+    log = machine.run("cat /run/canopa-install.log")
+    assert not any(secret in log for secret in filter(None, [PASSPHRASE, PASSWORD, done["recovery-key"]])), "the log has a secret"
+    machine.power_off()
+
+    # The recovery key must work as well as the passphrase.
+    for secret in [PASSPHRASE, done["recovery-key"]] if encrypted else [None]:
+        print("== boot the disk alone")
+        machine = Machine(work)
+        log_in(machine, secret)
+        print(
+            machine.run(
+                f"""
+                systemctl is-system-running --wait || {{ systemctl --failed; false; }}
+                test "$(stat -c '%a %U %G' /home/{USER})" = "700 {USER} {USER}"
+                getent shadow root | grep -q '^root:[!*]'
+                test "$(hostname)" = canopa-test
+                grep -qx LANG=en_US.UTF-8 /etc/locale.conf
+                test "$(readlink -f /etc/localtime)" = /usr/share/zoneinfo/Europe/Paris
+                cps verify
+                cps upgrade --check
+                """
+            )
+        )
+        machine.power_off()
+
+
+if __name__ == "__main__":
+    main()
