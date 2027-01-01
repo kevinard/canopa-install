@@ -1,12 +1,14 @@
 //! The `/install` directory of a medium written by `canopa-tools iso`.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
+use serde::{Deserialize, de::IgnoredAny};
 
 /// Where the installed system caches its publishers' repositories.
 pub(crate) const REPOSITORIES: &str = "/var/lib/cps";
@@ -66,8 +68,20 @@ impl Medium {
         self.dir.join("bundle/image.lock.json")
     }
 
+    /// Whether the medium installs `package`.
+    pub(crate) fn installs(&self, package: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Lock {
+            packages: BTreeMap<String, IgnoredAny>,
+        }
+        let path = self.lock();
+        let lock: Lock = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(lock.packages.contains_key(package))
+    }
+
     /// The installed system's `/etc/cps/image.kdl`.
-    pub(crate) fn installed_config(&self, kernel_options: &str) -> String {
+    pub(crate) fn installed_config(&self, kernel_options: &str, secure_boot: bool) -> String {
         let mut added = KdlDocument::new();
         let mut boot = KdlNode::new("boot-btrfs");
         for (key, value) in [
@@ -77,6 +91,9 @@ impl Medium {
             ("options", kernel_options),
         ] {
             boot.push(KdlEntry::new_prop(key, value));
+        }
+        if secure_boot {
+            boot.push(KdlEntry::new_prop("uki", true));
         }
         added.nodes_mut().push(boot);
         for package in ["system/elf-runtime", "system/systemd"] {
@@ -147,7 +164,7 @@ publisher "canopa" track="2027" {
             )
         );
         assert_eq!(
-            medium.installed_config("rw quiet"),
+            medium.installed_config("rw quiet", false),
             r#"schema-version 1 kind="image-config"
 architecture "x86_64"
 facet "debug.symbols" #false
@@ -160,6 +177,11 @@ stage-package "system/elf-runtime"
 stage-package "system/systemd"
 "#
         );
+        let signed = medium.installed_config("rw quiet", true);
+        assert!(signed.contains(
+            "options=\"rw quiet\" uki=#true
+"
+        ));
         Ok(())
     }
 }

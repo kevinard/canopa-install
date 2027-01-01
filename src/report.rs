@@ -5,7 +5,7 @@ use std::{cell::OnceCell, time::Instant};
 use anyhow::Error;
 use serde::Serialize;
 
-use crate::{command::LOG, disks::Disk};
+use crate::{command::LOG, disks::Disk, install::Installed, secure_boot::Keys};
 
 /// Steps of an installation, in order.
 #[derive(Clone, Copy, Serialize)]
@@ -47,6 +47,7 @@ enum Event<'a> {
     },
     Done {
         recovery_key: Option<&'a str>,
+        secure_boot: Option<Keys>,
     },
     Error {
         message: String,
@@ -95,17 +96,32 @@ impl Reporter {
         }
     }
 
-    pub(crate) fn done(&self, recovery_key: Option<&str>) {
+    pub(crate) fn done(&self, installed: &Installed) {
         if self.json {
-            emit(&Event::Done { recovery_key });
+            emit(&Event::Done {
+                recovery_key: installed.recovery_key.as_deref(),
+                secure_boot: installed.secure_boot,
+            });
             return;
         }
         println!("\nCanopa is installed.");
-        if let Some(key) = recovery_key {
+        if let Some(key) = &installed.recovery_key {
             println!(
                 "\nThis recovery key unlocks the disk if you forget the passphrase.\n\
                  Write it down now, it is not shown again:\n\n    {key}"
             );
+        }
+        match installed.secure_boot {
+            Some(Keys::Enrolled) => println!(
+                "\nThe firmware has this system's Secure Boot keys. It won't start this medium\n\
+                 again until you turn Secure Boot off in its settings."
+            ),
+            Some(Keys::NotEnrolled) => println!(
+                "\nSecure Boot is not on yet, because the firmware didn't take the keys. Put it in\n\
+                 setup mode in its settings, start Canopa and run:\n\n    \
+                 sudo sbctl enroll-keys --microsoft"
+            ),
+            None => {}
         }
         println!("\nRemove the installation medium and restart with: systemctl reboot");
     }

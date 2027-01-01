@@ -2,9 +2,11 @@
 """Install Canopa in a virtual machine without a network, break the result,
 repair it with `canopa-install enter`, and boot it.
 
-usage: tests/vm.py [--unencrypted] ISO
+usage: tests/vm.py [--unencrypted] [--secure-boot enrolled|not-enrolled] ISO
 
 ISO is written by `canopa-tools iso` with --options 'console=tty0 console=ttyS0'.
+With --secure-boot it has to install apps/sbctl. The firmware is in setup mode for
+`enrolled`, and has no Secure Boot for `not-enrolled`.
 Needs KVM, QEMU, OVMF, mtools, and `cargo build`. It takes about 15 minutes.
 """
 
@@ -25,6 +27,7 @@ PROGRAM = Path(__file__).parent.parent / "target/debug/canopa-install"
 FIRMWARE = Path("/usr/share/edk2/x64")
 PASSPHRASE, USER, PASSWORD = "disk secret", "ada", "user secret"
 FORGOTTEN = "forgotten secret"
+LOADERS = "/efi/EFI/systemd/systemd-bootx64.efi /efi/EFI/BOOT/BOOTX64.EFI"
 
 BREAK = """
 rm /usr/bin/login
@@ -42,14 +45,18 @@ echo '{USER}:{PASSWORD}' | chpasswd
 class Machine:
     """A running VM and its serial console."""
 
+    # OVMF_CODE.secboot.4m.fd instead if the firmware has Secure Boot.
+    code = "OVMF_CODE.4m.fd"
+
     def __init__(self, work, *drives):
         console = work / "console"
         console.unlink(missing_ok=True)
         # USB 2, because OVMF often stalls on any stick behind qemu-xhci.
         self.qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host"]
+            ["qemu-system-x86_64", "-machine", "q35,smm=on,accel=kvm", "-cpu", "host"]
+            + ["-global", "driver=cfi.pflash01,property=secure,value=on"]
             + ["-smp", "4", "-m", "3G", "-display", "none", "-nic", "none"]
-            + ["-drive", f"if=pflash,format=raw,readonly=on,file={FIRMWARE}/OVMF_CODE.4m.fd"]
+            + ["-drive", f"if=pflash,format=raw,readonly=on,file={FIRMWARE}/{self.code}"]
             + ["-drive", f"if=pflash,format=raw,file={work}/vars.fd"]
             + ["-device", "usb-ehci", "-serial", f"unix:{console},server=on,wait=off"]
             + ["-drive", f"file={work}/target.raw,if=none,id=target,format=raw,cache=unsafe"]
@@ -122,15 +129,18 @@ def log_in(machine, secret):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--unencrypted", action="store_true")
+    parser.add_argument("--secure-boot", choices=["enrolled", "not-enrolled"])
     parser.add_argument("iso", type=Path)
     options = parser.parse_args()
     encryption = "#false" if options.unencrypted else f'passphrase="{PASSPHRASE}"'
     with tempfile.TemporaryDirectory(prefix="canopa-install.", dir=PROGRAM.parent) as work:
-        test(Path(work), options.iso.resolve(), encryption, not options.unencrypted)
+        test(Path(work), options.iso.resolve(), encryption, not options.unencrypted, options.secure_boot)
     print("vm.py: passed")
 
 
-def test(work, iso, encryption, encrypted):
+def test(work, iso, encryption, encrypted, secure_boot):
+    if secure_boot == "enrolled":
+        Machine.code = "OVMF_CODE.secboot.4m.fd"
     shutil.copy(FIRMWARE / "OVMF_VARS.4m.fd", work / "vars.fd")
     with open(work / "target.raw", "wb") as target:
         target.truncate(24 << 30)
@@ -144,6 +154,7 @@ timezone "Europe/Paris"
 hostname "canopa-test"
 user "{USER}" password="{FORGOTTEN}"
 kernel-options "console=tty0 console=ttyS0"
+secure-boot {"#true" if secure_boot else "#false"}
 """
     )
     # A stick is larger than the medium on it.
@@ -172,6 +183,7 @@ kernel-options "console=tty0 console=ttyS0"
     )
     done = json.loads(output.splitlines()[-1])
     assert done["event"] == "done" and bool(done["recovery-key"]) == encrypted, done
+    assert done["secure-boot"] == secure_boot, done
     log = machine.run("cat /run/canopa-install.log")
     assert not any(secret in log for secret in filter(None, [PASSPHRASE, FORGOTTEN, done["recovery-key"]])), "the log has a secret"
 
@@ -180,7 +192,8 @@ kernel-options "console=tty0 console=ttyS0"
     enter = f"{unlock} /tmp/canopa-install enter /dev/nvme0n1"
     machine.run(f"{enter} -- sh -ec '{BREAK}'")
     machine.run(f"! {enter} -- cps verify --quick")
-    quoted = REPAIR.replace("'", "'\\''")
+    repair = REPAIR + (f"for loader in {LOADERS}; do sbctl sign $loader; done\n" if secure_boot else "")
+    quoted = repair.replace("'", "'\\''")
     print(machine.run(f"{enter} -- sh -exc '{quoted}' 2>&1"))
     machine.run(f"{enter} -- cps verify")
     machine.run(f"{enter} --subvolume @ -- cps list apps/less | grep dependency")
@@ -197,7 +210,8 @@ kernel-options "console=tty0 console=ttyS0"
     machine.power_off()
 
     # The recovery key must work as well as the passphrase.
-    for secret in [PASSPHRASE, done["recovery-key"]] if encrypted else [None]:
+    secrets = [PASSPHRASE, done["recovery-key"]] if encrypted else [None]
+    for secret in secrets:
         print("== boot the disk alone")
         machine = Machine(work)
         log_in(machine, secret)
@@ -217,7 +231,35 @@ kernel-options "console=tty0 console=ttyS0"
                 """
             )
         )
+        if secure_boot:
+            check_secure_boot(machine, secure_boot)
+        if secure_boot and secret == secrets[-1]:
+            print(machine.run("cps boot rollback"))
         machine.power_off()
+    if secure_boot:
+        print("== boot the system from before the staged change")
+        machine = Machine(work)
+        log_in(machine, secrets[0])
+        check_secure_boot(machine, secure_boot)
+        machine.run("cps list apps/less | grep dependency")
+        machine.power_off()
+
+
+def check_secure_boot(machine, keys):
+    """The firmware enforces the keys it has, and the system runs a signed UKI."""
+    state = "enabled" if keys == "enrolled" else "disabled"
+    print(
+        machine.run(
+            f"""
+            bootctl status --no-pager 2>/dev/null | grep -i 'secure boot: {state}'
+            for key in /var/lib/sbctl/keys/*/*.key; do stat -c '%a %U %n' $key | grep '^[46]00 root '; done
+            for loader in {LOADERS}; do sbctl verify $loader; done
+            """
+        )
+    )
+    environments = json.loads(machine.run("cps boot measurements --json"))["environments"]
+    [running] = [env for env in environments if env["is_default"]]
+    assert "lockdown=integrity" in running["cmdline"], running
 
 
 if __name__ == "__main__":

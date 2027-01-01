@@ -12,7 +12,8 @@ use crate::{
 
 type Check = fn(&str) -> Result<()>;
 
-pub(crate) fn ask() -> Result<Answers> {
+/// Secure Boot is offered only if the medium supports it.
+pub(crate) fn ask(secure_boot_supported: bool) -> Result<Answers> {
     println!("This installs Canopa on a whole disk. Nothing is written before you confirm.\n");
     let keymap = select("Keyboard layout", answers::keymaps()?, "us")?;
     // Passwords must be typed in the layout that the installed system will use.
@@ -43,6 +44,11 @@ pub(crate) fn ask() -> Result<Answers> {
     let passphrase = encrypt
         .then(|| new_password("disk passphrase"))
         .transpose()?;
+    let secure_boot = secure_boot_supported
+        && Confirm::new("Set up Secure Boot with this system's own keys?")
+            .with_default(false)
+            .with_help_message("This blocks hibernation and kernel modules that Canopa didn't sign")
+            .prompt()?;
 
     Ok(Answers {
         disk: disk.path.into(),
@@ -54,6 +60,7 @@ pub(crate) fn ask() -> Result<Answers> {
         user,
         password,
         kernel_options: String::new(),
+        secure_boot,
     })
 }
 
