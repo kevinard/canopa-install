@@ -23,6 +23,8 @@ pub(crate) struct Answers {
     pub(crate) password: String,
     /// More kernel arguments for the installed system.
     pub(crate) kernel_options: String,
+    /// Sign what the system boots with keys of its own.
+    pub(crate) secure_boot: bool,
 }
 
 impl Answers {
@@ -54,15 +56,17 @@ impl Answers {
             Some(node) => argument(node)?,
             None => String::new(),
         };
+        let secure_boot = match nodes.take("secure-boot")? {
+            Some(node) => switch(node)?,
+            None => false,
+        };
         let user = nodes.take("user")?.context("no user")?;
         let user_name = argument(user)?;
         let password = property(user, "password")?.map(str::to_owned);
         let encryption = nodes.take("encryption")?;
-        let encrypted = match encryption.and_then(|node| node.get(0)) {
-            None => true,
-            Some(value) => value
-                .as_bool()
-                .context("encryption takes #true or #false")?,
+        let encrypted = match encryption {
+            Some(node) if node.get(0).is_some() => switch(node)?,
+            _ => true,
         };
         let passphrase = match encryption {
             Some(node) => property(node, "passphrase")?.map(str::to_owned),
@@ -92,6 +96,7 @@ impl Answers {
             },
             user: user_name,
             kernel_options,
+            secure_boot,
         })
     }
 
@@ -157,6 +162,11 @@ fn argument(node: &KdlNode) -> Result<String> {
     let value = node.get(0).and_then(KdlValue::as_string);
     let value = value.with_context(|| format!("{} takes a string", node.name().value()))?;
     Ok(value.to_owned())
+}
+
+fn switch(node: &KdlNode) -> Result<bool> {
+    let value = node.get(0).and_then(KdlValue::as_bool);
+    value.with_context(|| format!("{} takes #true or #false", node.name().value()))
 }
 
 fn property<'a>(node: &'a KdlNode, key: &str) -> Result<Option<&'a str>> {
@@ -309,6 +319,19 @@ mod tests {
         assert_eq!(given.passphrase.as_deref(), Some("p2"));
         let off = Answers::parse(&format!("{ANSWERS}\nencryption #false"), no_secret)?;
         assert_eq!(off.passphrase, None);
+        Ok(())
+    }
+
+    #[test]
+    fn secure_boot_is_off_unless_asked_for() -> Result<()> {
+        let text = format!("{ANSWERS}\nencryption #false");
+        assert!(!Answers::parse(&text, no_secret)?.secure_boot);
+        let on = Answers::parse(&format!("{text}\nsecure-boot #true"), no_secret)?;
+        assert!(on.secure_boot);
+        assert_eq!(
+            parse_error(&format!("{text}\nsecure-boot")),
+            "secure-boot takes #true or #false"
+        );
         Ok(())
     }
 

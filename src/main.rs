@@ -9,6 +9,7 @@ mod guided;
 mod install;
 mod medium;
 mod report;
+mod secure_boot;
 
 use std::{
     ffi::OsString,
@@ -107,7 +108,7 @@ fn run(cli: Cli, report: &Reporter) -> Result<ExitCode> {
             let medium = Medium::open(&cli.medium)?;
             install::close_interrupted();
             let answers = read_answers(&apply)?;
-            let disk = check(&answers)?;
+            let disk = check(&answers, &medium)?;
             if apply.dry_run {
                 report.checked(&disk);
                 return Ok(ExitCode::SUCCESS);
@@ -121,8 +122,8 @@ fn run(cli: Cli, report: &Reporter) -> Result<ExitCode> {
         None => {
             let medium = Medium::open(&cli.medium)?;
             install::close_interrupted();
-            let answers = guided::ask()?;
-            let disk = check(&answers)?;
+            let answers = guided::ask(secure_boot::supported(&medium)?)?;
+            let disk = check(&answers, &medium)?;
             guided::confirm(&disk)?;
             install::install(&medium, &answers, &disk, report)?;
         }
@@ -131,12 +132,15 @@ fn run(cli: Cli, report: &Reporter) -> Result<ExitCode> {
 }
 
 /// Everything that can be known before the disk is erased.
-fn check(answers: &Answers) -> Result<Disk> {
+fn check(answers: &Answers, medium: &Medium) -> Result<Disk> {
     ensure!(
         Path::new("/sys/firmware/efi").exists(),
         "this system was started in BIOS mode; Canopa needs UEFI"
     );
     answers.check()?;
+    if answers.secure_boot {
+        secure_boot::check(medium)?;
+    }
     let disk = disks::find(&answers.disk)?;
     if let Some(problem) = &disk.problem {
         bail!("cannot install on {disk}: {problem}");

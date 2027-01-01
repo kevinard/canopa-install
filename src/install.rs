@@ -17,6 +17,7 @@ use crate::{
     disks::Disk,
     medium::{Medium, REPOSITORIES},
     report::{Logged, Reporter, Step},
+    secure_boot,
 };
 
 /// The top level of the target's Btrfs volume.
@@ -45,11 +46,19 @@ pub(crate) fn install(
         root: Path::new(VOLUME).join("@"),
     };
     let result = target.write(disk);
-    let closed = close(&runner, &[REPOSITORIES, ESP, VOLUME]);
-    let recovery_key = result.context(Logged)?;
+    let closed = close(&runner, &[REPOSITORIES, secure_boot::KEYS, ESP, VOLUME]);
+    let installed = result.context(Logged)?;
     closed.context(Logged)?;
-    report.done(recovery_key.as_deref());
+    report.done(&installed);
     Ok(())
+}
+
+/// What the person installing has to know at the end.
+pub(crate) struct Installed {
+    /// Unlocks an encrypted disk.
+    pub(crate) recovery_key: Option<String>,
+    /// Set if the system was set up for Secure Boot.
+    pub(crate) secure_boot: Option<secure_boot::Keys>,
 }
 
 struct Target<'a> {
@@ -62,8 +71,7 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
-    /// Returns the recovery key of an encrypted disk.
-    fn write(&self, disk: &Disk) -> Result<Option<String>> {
+    fn write(&self, disk: &Disk) -> Result<Installed> {
         let (esp, partition) = self.partition(disk)?;
         let mut kernel_options = format!("rd.vconsole.keymap={} rw", self.answers.keymap);
         let (device, recovery_key) = match &self.answers.passphrase {
@@ -87,8 +95,11 @@ impl Target<'_> {
         self.format(&device, &esp)?;
         self.install_packages()?;
         self.configure(&device, &esp, &kernel_options)?;
-        self.install_boot_loader(&kernel_options)?;
-        Ok(recovery_key)
+        let secure_boot = self.install_boot_loader(&kernel_options)?;
+        Ok(Installed {
+            recovery_key,
+            secure_boot,
+        })
     }
 
     /// Create the ESP and the system partition, and return them in that order.
@@ -165,6 +176,13 @@ impl Target<'_> {
                     .arg(Path::new(VOLUME).join(subvolume)),
             )?;
         }
+        // systemd creates it at the first boot, but CPS builds UKIs in it, which
+        // `canopa-install enter` may need before that.
+        self.runner.run(
+            Command::new("install")
+                .args(["-d", "-m", "1777"])
+                .arg(Path::new(VOLUME).join("@var/tmp")),
+        )?;
         mount_esp(self.runner, esp, Path::new(ESP))
     }
 
@@ -247,7 +265,9 @@ impl Target<'_> {
     fn configure_cps(&self, kernel_options: &str) -> Result<()> {
         self.write_file(
             "etc/cps/image.kdl",
-            &self.medium.installed_config(kernel_options),
+            &self
+                .medium
+                .installed_config(kernel_options, self.answers.secure_boot),
         )?;
         let repositories = Path::new(VOLUME)
             .join("@var")
@@ -284,19 +304,32 @@ impl Target<'_> {
         self.runner.run(Command::new("umount").arg(REPOSITORIES))
     }
 
-    fn install_boot_loader(&self, kernel_options: &str) -> Result<()> {
+    fn install_boot_loader(&self, kernel_options: &str) -> Result<Option<secure_boot::Keys>> {
         self.report.step(Step::InstallBootLoader);
         self.runner.run(
             Command::new("bootctl")
                 .arg(format!("--esp-path={ESP}"))
                 .arg("install"),
         )?;
+        if self.answers.secure_boot {
+            secure_boot::create_keys(self.runner)?;
+            secure_boot::sign_boot_loader(self.runner)?;
+        }
         self.cps(|cps| {
             cps.args(["boot", "activate", "--known-good", "--root"])
                 .arg(&self.root)
                 .args(["--btrfs-volume", VOLUME, "--esp", ESP])
-                .args(["--options", kernel_options])
-        })
+                .args(["--options", kernel_options]);
+            if self.answers.secure_boot {
+                cps.arg("--uki");
+            }
+            cps
+        })?;
+        // Last, so that the firmware never expects keys of a system that isn't there.
+        self.answers
+            .secure_boot
+            .then(|| secure_boot::enroll_keys(self.runner))
+            .transpose()
     }
 
     fn cps(&self, arguments: impl FnOnce(&mut Command) -> &mut Command) -> Result<()> {
